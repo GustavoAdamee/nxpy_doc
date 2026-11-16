@@ -79,3 +79,7 @@ _minted-*/
 /figuras/normas.jpg
 /figuras/quadro1.eps
 /figuras/quadro2.eps
+
+# Logs usados como dados e listagens do documento
+!codigos-fonte/*.log
+!dados/*.log
