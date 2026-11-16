@@ -2,4 +2,411 @@
 
 \chapter{Desenvolvimento}\label{cap:desenvolvimento}
 
-Este capítulo descreve a biblioteca \textit{nx\_py}, resultado prático deste trabalho. São apresentados a organização interna da biblioteca, os dois caminhos de transferência de tensores entre Elixir e Python, a reconstrução de tensores a partir de objetos Python, a cobertura de tipos numéricos e os cuidados de gerenciamento de memória exigidos pelo caminho sem cópia. Ao final, os mecanismos de transferência são avaliados empiricamente por meio de medições do uso de memória residente do processo.
+Este capítulo descreve a biblioteca nx\_py, resultado prático deste trabalho. São apresentados os requisitos que orientaram o projeto, a organização interna da biblioteca, os dois caminhos de transferência de tensores entre Elixir e Python, a cobertura de tipos numéricos, a reconstrução de tensores a partir de objetos Python, os cuidados de gerenciamento de memória exigidos pelo caminho sem cópia e as práticas de engenharia adotadas. Ao final, os mecanismos de transferência são avaliados empiricamente por meio de medições do uso de memória do processo.
+
+\section{Requisitos e decisões de projeto}\label{sec:requisitos}
+
+A biblioteca foi projetada a partir de quatro requisitos, derivados dos objetivos específicos apresentados na \autoref{subsec:objetivos-especificos}:
+
+\begin{enumerate}[label=(\alph*)]
+    \item um tensor \gls{Nx} pode ser passado diretamente como variável global de uma chamada \texttt{Pythonx.eval}, sem etapa prévia de configuração;
+    \item o mecanismo de transferência, com ou sem cópia, é escolhido pela biblioteca a partir do \textit{backend} em que o tensor está armazenado, e não pelo usuário;
+    \item o código Python recebe sempre um objeto do mesmo tipo, \texttt{NxTensor}, independentemente do caminho percorrido;
+    \item todos os tipos numéricos do \gls{Nx} têm uma representação correspondente do lado Python.
+\end{enumerate}
+
+Para atender a esses requisitos, quatro decisões orientaram a implementação. A primeira foi integrar a biblioteca ao Pythonx por meio do protocolo \texttt{Pythonx.Encoder}, em vez de oferecer uma \gls{API} própria de envio. Como discutido na \autoref{sec:ecossistema-erlang-elixir}, um protocolo pode ser implementado por terceiros para um tipo de dado que não lhes pertence. Ao implementar \texttt{Pythonx.Encoder} para o \textit{struct} \texttt{Nx.Tensor}, a nx\_py faz com que o próprio Pythonx invoque a conversão sempre que um tensor aparece entre as variáveis globais de uma avaliação, o que atende ao requisito (a). A segunda decisão foi adotar o NumPy \citep{harris2020} como única representação de destino, pelos motivos expostos na introdução do \autoref{cap:fundamentacao}. A terceira foi manter o interpretador Python no mesmo processo do sistema operacional que a \gls{BEAM}, como já faz o Pythonx (\autoref{sec:pythonx}); é essa condição que permite ao Python usar diretamente o endereço de memória de um tensor EXLA (\autoref{sec:exla-memoria}).
+
+A quarta decisão foi fixar as versões de todas as dependências, tanto do lado Elixir (\gls{Nx}, EXLA e Pythonx) quanto do lado Python (NumPy e \texttt{ml\_dtypes}), para que o comportamento descrito neste capítulo e as medições da \autoref{sec:avaliacao} possam ser reproduzidos. As versões usadas nas medições constam da \autoref{tab:ambiente}.
+
+O \autoref{code:quick-start} mostra o uso da biblioteca de ponta a ponta e serve de referência para as seções seguintes. Um tensor EXLA é passado ao Python como variável global, multiplicado por dez na própria memória do tensor e convertido de volta em tensor \gls{Nx} pela função de reconstrução da biblioteca, \texttt{NxPy.from\_python/2}. Não há chamada de configuração nem informação de tipo ou forma fornecida pelo usuário: esses metadados são lidos do objeto devolvido pelo Python.
+
+\begin{sourcecode}[htb]
+\caption{Exemplo de uso da nx\_py de ponta a ponta}
+\label{code:quick-start}
+\codigofonte{Elixir}{nx_py_quick_start.exs}
+\fonte{Autoria própria}
+\end{sourcecode}
+
+\section{Arquitetura e organização interna}\label{sec:arquitetura}
+
+A biblioteca é composta por quatro módulos Elixir e por um pequeno pacote Python distribuído junto com ela. A \autoref{fig:arquitetura} mostra como esses componentes se relacionam ao longo de uma ida e volta de um tensor.
+
+\begin{figure}[htb]
+\centering
+\caption{Arquitetura da nx\_py e despacho por \textit{backend}}
+\label{fig:arquitetura}
+\begin{tikzpicture}[scale=0.92, transform shape,
+    every node/.style={font=\small},
+    bloco/.style={draw, rounded corners=2pt, align=center, minimum height=8mm, inner sep=4pt, fill=white},
+    seta/.style={-{Stealth[length=2.2mm]}, semithick},
+    rotulo/.style={font=\scriptsize\itshape, align=center}
+  ]
+  % Ida (Elixir -> Python)
+  \node[bloco] (tensor) at (0,0) {\texttt{Nx.Tensor}};
+  \node[bloco] (impl) at (0,-1.8) {\texttt{defimpl Pythonx.Encoder,}\\\texttt{for: Nx.Tensor}};
+  \node[bloco] (ptr) at (-3.8,-3.9) {\texttt{encode\_pointer/1}\\{\scriptsize sem cópia}};
+  \node[bloco] (bin) at (3.8,-3.9) {\texttt{encode\_binary/1}\\{\scriptsize com cópia}};
+  \node[bloco] (dtype) at (0,-3.9) {\texttt{NxPy.Dtype}};
+  \node[bloco] (nxt) at (0,-6.9) {\texttt{nx\_py.NxTensor}\\{\scriptsize (\textit{ndarray} NumPy)}};
+  \node[bloco] (codigo) at (5.2,-6.9) {código Python\\do usuário};
+  % Volta (Python -> Elixir)
+  \node[bloco] (from) at (7.6,-1.8) {\texttt{NxPy.from\_python/2}};
+  \node[bloco] (out) at (7.6,0) {\texttt{Nx.Tensor}};
+
+  \draw[seta] (tensor) -- node[rotulo, left] {variável global de\\\texttt{Pythonx.eval}} (impl);
+  \draw[seta] (impl.west) -| node[rotulo, left, pos=0.75] {\textit{backend} com\\ponteiro} (ptr.north);
+  \draw[seta] (impl.east) -| node[rotulo, right, pos=0.75] {\texttt{Nx.Binary-}\\\texttt{Backend}} (bin.north);
+  \draw[densely dotted] (ptr) -- (dtype);
+  \draw[densely dotted] (bin) -- (dtype);
+  \draw[seta] (ptr.south) -- ++(0,-0.7) -| ([xshift=-5mm]nxt.north);
+  \draw[seta] (bin.south) -- ++(0,-0.7) -| ([xshift=5mm]nxt.north);
+  \draw[seta, {Stealth[length=2.2mm]}-{Stealth[length=2.2mm]}] (nxt) -- (codigo);
+  \draw[seta] (codigo.north) -- ++(0,0.9) -| node[rotulo, right, pos=0.8] {\texttt{NxTensor}\\devolvido} (from.south);
+  \draw[seta] (from) -- node[rotulo, right] {\texttt{from\_pointer/4} ou\\\texttt{from\_binary/2}} (out);
+
+  % Fronteira Elixir / Python
+  \draw[dashed, gray] (-5.6,-5.5) -- (9.4,-5.5);
+  \node[font=\scriptsize, gray, anchor=south west] at (-5.6,-5.5) {Elixir (\gls{BEAM})};
+  \node[font=\scriptsize, gray, anchor=north west] at (-5.6,-5.5) {Python (CPython, mesmo processo)};
+\end{tikzpicture}
+\fonte{Autoria própria}
+\end{figure}
+
+O ponto de entrada é a implementação do protocolo \texttt{Pythonx.Encoder} para tensores, reproduzida de forma resumida no \autoref{code:dispatch}. Ao receber um tensor, ela verifica em qual \textit{backend} ele está armazenado e escolhe um dos dois caminhos de codificação. Tensores do \texttt{Nx.BinaryBackend} seguem o caminho com cópia. Tensores de \textit{backends} que oferecem a função do \gls{Nx} para exportar o endereço de memória de um tensor (\texttt{to\_pointer/2}, \autoref{sec:exla-memoria}) seguem o caminho sem cópia. O \texttt{Nx.BinaryBackend} é testado primeiro porque também declara essa função, embora ela apenas sinalize que o \textit{backend} não trabalha com endereços. Para os demais \textit{backends}, a biblioteca interrompe a execução com um erro que nomeia o \textit{backend} e indica as alternativas. Como a escolha ocorre a cada codificação, o usuário não precisa configurar a biblioteca, e um novo \textit{backend} que ofereça as funções de endereço do \gls{Nx} passa a ser suportado sem alteração na nx\_py.
+
+\begin{sourcecode}[htb]
+\caption{Despacho por \textit{backend} na implementação de \texttt{Pythonx.Encoder}}
+\label{code:dispatch}
+\codigofonte{Elixir}{nx_py_encoder_dispatch.exs}
+\fonte{Autoria própria}
+\end{sourcecode}
+
+O módulo \texttt{NxPy.Encoder} contém as duas funções de codificação, uma para cada caminho: \texttt{encode\_binary/1}, com cópia, e \texttt{encode\_pointer/1}, sem cópia, detalhadas nas Seções~\ref{sec:caminho-copia} e~\ref{sec:caminho-zero-copy}. Ambas terminam da mesma forma: executam um trecho Python que constrói um \textit{ndarray} e o envolve em um objeto \texttt{NxTensor}, devolvido ao Elixir como uma referência ao objeto Python (um \texttt{Pythonx.Object}). O módulo \texttt{NxPy.Dtype} faz a correspondência, nos dois sentidos, entre os tipos numéricos do \gls{Nx} e os do NumPy, chamados \textit{dtypes}, e é o único lugar da biblioteca que conhece essa tabela (\autoref{sec:cobertura-tipos}).
+
+O pacote Python \texttt{nx\_py}, mantido no diretório \texttt{priv/python} da biblioteca, define a classe \texttt{NxTensor}. Ela guarda um \textit{ndarray} no atributo \texttt{array} e expõe, como propriedades, o endereço dos dados, o \textit{dtype} e a forma do \textit{array}, além de um método que devolve esses metadados no formato esperado pela reconstrução. A existência de uma classe própria, em vez de um \textit{ndarray} puro, estabelece um contrato estável entre os dois lados: o código Python do usuário lê e escreve em \texttt{tensor.array} e devolve um \texttt{NxTensor}, e o lado Elixir sabe exatamente quais campos consultar. O objeto devolvido não precisa ser o mesmo que foi recebido; qualquer \texttt{NxTensor}, inclusive um criado em Python sobre um \textit{array} novo, pode ser reconstruído.
+
+A função \texttt{NxPy.from\_python/2}, no módulo principal \texttt{NxPy}, faz o caminho inverso, convertendo o objeto devolvido pelo Python em um tensor \gls{Nx} (\autoref{sec:reconstrucao}). O mesmo módulo oferece \texttt{NxPy.init\_python/1}, que prepara o ambiente Python: instala o pacote \texttt{nx\_py} e suas dependências, o NumPy e o \texttt{ml\_dtypes}, em versões fixas, e aceita dependências adicionais informadas pelo usuário.
+
+O \autoref{quad:backends} resume, para cada tipo de \textit{backend}, a codificação aplicada na ida e a função usada na reconstrução.
+
+\begin{tabframed}[htb]
+\caption{\textit{Backend}, codificação e reconstrução na nx\_py}
+\label{quad:backends}
+\renewcommand{\arraystretch}{1.5}
+\begin{tabular}{|p{3.9cm}|p{5.5cm}|p{4.9cm}|}
+\cline{1-3}
+\multicolumn{1}{|c|}{\textbf{\textit{Backend}}} & \multicolumn{1}{c|}{\textbf{Codificação (Elixir $\to$ Python)}} & \multicolumn{1}{c|}{\textbf{Reconstrução (Python $\to$ Elixir)}} \\ \cline{1-3}
+EXLA, cliente \texttt{:host} & \texttt{encode\_pointer/1}: visão sobre o \textit{DeviceBuffer}, sem cópia & \texttt{Nx.from\_pointer/4}, sem cópia \\ \cline{1-3}
+\texttt{Nx.BinaryBackend} & \texttt{encode\_binary/1}: \textit{array} próprio do Python, com cópia & \texttt{Nx.from\_binary/2} e \texttt{Nx.reshape/2}, com cópia \\ \cline{1-3}
+Outro \textit{backend} com suporte a ponteiros & \texttt{encode\_pointer/1}, sem cópia & \texttt{Nx.from\_pointer/4}, sem cópia \\ \cline{1-3}
+\textit{Backend} sem suporte a ponteiros & erro \texttt{Protocol.\allowbreak UndefinedError} & erro \texttt{ArgumentError} \\ \cline{1-3}
+\end{tabular}
+\fonte{Autoria própria}
+\addcontentsline{loge}{tabframed}{\protect\numberline{\thetabframed}\textit{Backend}, codificação e reconstrução na nx\_py}
+\end{tabframed}
+
+\section{Caminho com cópia: \texttt{Nx.BinaryBackend}}\label{sec:caminho-copia}
+
+Quando o tensor está armazenado no \texttt{Nx.BinaryBackend}, seus dados já são um binário Erlang mantido pela \gls{BEAM} (\autoref{sec:numerical-elixir}). A função \texttt{encode\_binary/1} obtém esse binário com \texttt{Nx.to\_binary/1} e o envia ao Python junto com a forma e o tipo do tensor. Do lado Python, uma única linha constrói o \textit{array}:
+
+\begin{center}
+\texttt{np.frombuffer(data, dtype=np.dtype(dtype\_str)).copy().reshape(shape)}
+\end{center}
+
+O caminho percorre, portanto, quatro etapas. Primeiro, \texttt{Nx.to\_binary/1} devolve o binário que já está armazenado no \textit{backend}, sem cópia. Em seguida, ao entregar esse binário ao Python, o Pythonx cria um objeto \texttt{bytes} e copia para ele o conteúdo, por meio da função \texttt{PyBytes\_FromStringAndSize} (\autoref{sec:conversao-dados}); essa é a primeira cópia. Depois, \texttt{numpy.frombuffer()} cria uma visão do objeto \texttt{bytes}, isto é, um \textit{array} que lê a mesma memória sem copiá-la, e \texttt{copy()} produz um \textit{array} independente; essa é a segunda cópia. Por fim, \texttt{reshape} restaura a forma original sem mover dados, e o \textit{array} é envolvido em um \texttt{NxTensor}.
+
+A segunda cópia é deliberada. Uma visão sobre um objeto \texttt{bytes} é somente de leitura, pois \texttt{bytes} é imutável em Python, e depende da vida do objeto temporário criado pela conversão. Com \texttt{copy()}, o \textit{array} passa a ter posse da própria memória e pode ter seus valores alterados diretamente pelo código do usuário, o que mantém o comportamento observado em Python igual ao do caminho sem cópia: em ambos, \texttt{tensor.array} é um \textit{array} gravável. A diferença é que, neste caminho, as escritas em Python não alteram o tensor original, cujo binário permanece intacto na \gls{BEAM}.
+
+Os tipos inteiros de largura inferior a um \textit{byte} recebem um tratamento prévio, descrito na \autoref{sec:cobertura-tipos}. Em resumo, enviar ao Python um tensor do \texttt{Nx.BinaryBackend} duplica seus dados duas vezes (o objeto \texttt{bytes} e o \textit{array} copiado), e trazê-lo de volta ao Elixir duplica mais uma vez (\autoref{sec:reconstrucao}). A \autoref{sec:avaliacao} mede o uso de memória do processo para conferir se essas cópias de fato aparecem.
+
+\section{Caminho sem cópia: EXLA \texttt{:host}}\label{sec:caminho-zero-copy}
+
+Quando o \textit{backend} permite exportar o endereço de memória de um tensor, como o EXLA com o cliente \texttt{:host}, a função \texttt{encode\_pointer/1} não transfere o conteúdo do tensor, apenas informações sobre ele. Ela obtém do \gls{Nx}, com \texttt{Nx.to\_pointer/2}, o endereço do \textit{DeviceBuffer} e seu tamanho em \textit{bytes} (\autoref{sec:exla-memoria}) e envia ao Python esses dois números, a forma e o tipo do tensor. O trecho executado em Python é o mesmo do \autoref{code:ctypes-numpy}: a biblioteca \texttt{ctypes}, que permite ao Python acessar a memória a partir de um endereço, declara um vetor de \textit{bytes} sobre o endereço recebido, e \texttt{numpy.frombuffer()} interpreta essa região com o tipo e a forma do tensor. O resultado é envolvido em um \texttt{NxTensor}.
+
+Nenhuma etapa desse caminho copia dados. Os valores que atravessam a fronteira do Pythonx são inteiros e uma tupla pequena, cujo custo não depende do tamanho do tensor. O \textit{array} criado é uma visão: o próprio NumPy informa que ele não é dono da memória, e o endereço de seus dados coincide com o informado pelo \gls{Nx}. Como o vetor \texttt{ctypes} é gravável, a visão também é, e uma escrita feita em Python, como \texttt{arr *= 10} no \autoref{code:quick-start}, altera diretamente o \textit{DeviceBuffer}. Ao ler o tensor original no Elixir depois da chamada, obtêm-se os valores modificados. Esse comportamento é o requisito do terceiro objetivo específico e é verificado por três observadores independentes na \autoref{sec:avaliacao}.
+
+Como o despacho descrito na \autoref{sec:arquitetura} não menciona o EXLA pelo nome, qualquer \textit{backend} que permita exportar endereços de memória segue este caminho.
+
+A \autoref{fig:fluxos} compara os dois caminhos de ida e marca os pontos em que o conteúdo do tensor é copiado.
+
+\begin{figure}[htb]
+\centering
+\caption{Caminhos de ida com cópia e sem cópia, com as cópias de dados marcadas}
+\label{fig:fluxos}
+\begin{tikzpicture}[scale=0.92, transform shape,
+    every node/.style={font=\small},
+    bloco/.style={draw, rounded corners=2pt, align=center, minimum width=5.4cm, minimum height=8mm, inner sep=3pt, fill=white},
+    copia/.style={bloco, very thick, fill=black!8},
+    seta/.style={-{Stealth[length=2.2mm]}, semithick},
+    titulo/.style={font=\small\bfseries, align=center}
+  ]
+  % Caminho com cópia
+  \node[titulo] at (0,0.9) {\texttt{Nx.BinaryBackend}\\(com cópia)};
+  \node[bloco] (b1) at (0,0) {binário Erlang do tensor};
+  \node[bloco] (b2) at (0,-1.4) {\texttt{Nx.to\_binary/1}\\{\scriptsize mesmo binário, sem cópia}};
+  \node[copia] (b3) at (0,-2.9) {\texttt{bytes} do Python\\{\scriptsize cópia 1: \texttt{PyBytes\_FromStringAndSize}}};
+  \node[copia] (b4) at (0,-4.4) {\texttt{frombuffer(...).copy()}\\{\scriptsize cópia 2: \textit{array} com posse própria}};
+  \node[bloco] (b5) at (0,-5.9) {\texttt{NxTensor}};
+  \foreach \a/\b in {b1/b2,b2/b3,b3/b4,b4/b5} \draw[seta] (\a) -- (\b);
+
+  % Caminho sem cópia
+  \node[titulo] at (7.2,0.9) {EXLA \texttt{:host}\\(sem cópia)};
+  \node[bloco] (e1) at (7.2,0) {\textit{DeviceBuffer} do EXLA};
+  \node[bloco] (e2) at (7.2,-1.4) {\texttt{Nx.to\_pointer(mode: :local)}\\{\scriptsize endereço e tamanho}};
+  \node[bloco] (e3) at (7.2,-2.9) {inteiros no Python\\{\scriptsize apenas metadados}};
+  \node[bloco] (e4) at (7.2,-4.4) {\texttt{ctypes} + \texttt{frombuffer}\\{\scriptsize visão gravável}};
+  \node[bloco] (e5) at (7.2,-5.9) {\texttt{NxTensor}};
+  \foreach \a/\b in {e1/e2,e2/e3,e3/e4,e4/e5} \draw[seta] (\a) -- (\b);
+  \draw[seta, densely dashed] (e4.east) -- ++(0.5,0) |- node[font=\scriptsize\itshape, right, pos=0.25, align=left] {mesma\\região} (e1.east);
+
+  % Fronteira
+  \draw[dashed, gray] (-4,-2.15) -- (10.4,-2.15);
+  \node[font=\scriptsize, gray, anchor=south west] at (-4,-2.15) {Elixir};
+  \node[font=\scriptsize, gray, anchor=north west] at (-4,-2.15) {Python};
+\end{tikzpicture}
+\fonte{Autoria própria}
+\end{figure}
+
+\section{Cobertura de tipos}\label{sec:cobertura-tipos}
+
+O \gls{Nx} define 20 tipos numéricos, e o módulo \texttt{NxPy.Dtype} associa cada um deles a um nome de \textit{dtype} reconhecido pelo NumPy. Os inteiros com e sem sinal de 8 a 64 \textit{bits}, os pontos flutuantes de 16 a 64 \textit{bits} e os complexos de 64 e 128 \textit{bits} têm representação nativa no NumPy. Os demais, isto é, \textit{bfloat16}, as duas variantes de \textit{float8} e os inteiros de 2 e 4 \textit{bits}, são registrados pelo pacote \texttt{ml\_dtypes} \citep{mldtypes2024}, que a função \texttt{init\_python/1} instala e o código de codificação importa antes de criar o \textit{array}. A \autoref{tab:tipos} apresenta a correspondência completa.
+
+\begin{table}[htb]
+\centering
+\caption{Correspondência entre tipos do Nx e \textit{dtypes} do NumPy}
+\label{tab:tipos}
+\small
+\begin{tabular}{>{\raggedright\arraybackslash}p{4.4cm}>{\raggedright\arraybackslash}p{4.4cm}>{\raggedright\arraybackslash}p{2.1cm}>{\raggedright\arraybackslash}p{3.4cm}}
+\toprule
+\textbf{Tipo Nx} & \textbf{\textit{dtype} NumPy} & \textbf{Origem} & \textbf{Sem cópia no EXLA} \\
+\midrule
+\texttt{\{:f, 64\}}, \texttt{\{:f, 32\}}, \texttt{\{:f, 16\}} & \texttt{float64}, \texttt{float32}, \texttt{float16} & NumPy & sim \\
+\texttt{\{:s, 64\}} a \texttt{\{:s, 8\}} & \texttt{int64} a \texttt{int8} & NumPy & sim \\
+\texttt{\{:u, 64\}} a \texttt{\{:u, 8\}} & \texttt{uint64} a \texttt{uint8} & NumPy & sim \\
+\texttt{\{:c, 64\}}, \texttt{\{:c, 128\}} & \texttt{complex64}, \texttt{complex128} & NumPy & sim \\
+\texttt{\{:bf, 16\}} & \texttt{bfloat16} & \texttt{ml\_dtypes} & sim \\
+\texttt{\{:f, 8\}} & \texttt{float8\_e5m2} & \texttt{ml\_dtypes} & sim \\
+\texttt{\{:f8\_e4m3fn, 8\}} & \texttt{float8\_e4m3fn} & \texttt{ml\_dtypes} & sim \\
+\texttt{\{:s, 4\}}, \texttt{\{:s, 2\}} & \texttt{int4}, \texttt{int2} & \texttt{ml\_dtypes} & não (ampliados para \texttt{int8}) \\
+\texttt{\{:u, 4\}}, \texttt{\{:u, 2\}} & \texttt{uint4}, \texttt{uint2} & \texttt{ml\_dtypes} & não (ampliados para \texttt{uint8}) \\
+\bottomrule
+\end{tabular}
+\fonte{Autoria própria}
+\end{table}
+
+Os inteiros menores que um \textit{byte} exigem um passo adicional, já antecipado na \autoref{sec:conversao-dados}. O \gls{Nx} armazena esses valores empacotados, com dois elementos de 4 \textit{bits} ou quatro de 2 \textit{bits} em cada \textit{byte}, enquanto os tipos \texttt{int4}, \texttt{int2}, \texttt{uint4} e \texttt{uint2} do \texttt{ml\_dtypes} ocupam um \textit{byte} por elemento. Uma visão direta sobre o \textit{buffer} empacotado teria metade (ou um quarto) dos \textit{bytes} necessários para preencher a forma do tensor. Por isso, antes de qualquer outra etapa, as duas funções de codificação convertem esses tensores para inteiros de 8 \textit{bits} (\texttt{\{:s, 8\}} ou \texttt{\{:u, 8\}}). A ampliação cria um novo tensor e, no EXLA, um novo \textit{DeviceBuffer}; consequentemente, esses quatro tipos não preservam a propriedade de \textit{zero-copy}: Python recebe uma visão do \textit{buffer} ampliado, e não do original. Na volta, o \textit{array} chega como \texttt{int8} ou \texttt{uint8}, e a biblioteca não o converte de volta ao tipo original; se necessário, o usuário faz essa conversão com \texttt{Nx.as\_type/2}.
+
+A cobertura foi verificada em dois níveis, que não se confundem. Os 16 tipos regulares, incluindo \textit{bfloat16} e as variantes de \textit{float8}, foram exercitados com o interpretador Python real por um \textit{script} de integração: cada tipo é codificado a partir de um tensor EXLA e o \textit{dtype} e a forma do \texttt{NxTensor} recebido em Python são conferidos contra a tabela, e \textit{bfloat16} e \textit{float8\_e5m2} fazem ainda a ida e volta completa, com uma operação aritmética em Python e a reconstrução do resultado. Os quatro tipos sub-byte, por sua vez, são cobertos pelo mapeamento e pela ampliação para 8 \textit{bits}, verificados nos testes unitários (\autoref{sec:engenharia}), e não por uma transferência sem cópia.
+
+\section{Reconstrução e gerenciamento de memória}\label{sec:reconstrucao}
+
+A função \texttt{NxPy.from\_python/2} recebe o objeto devolvido pelo código Python e reconstrói um tensor \gls{Nx}. Para isso, consulta o \texttt{NxTensor}, que informa o tipo, a forma e, conforme o \textit{backend} de destino escolhido pelo usuário (opção \texttt{backend:}), os próprios dados ou apenas o endereço deles. Com o \texttt{Nx.BinaryBackend}, o Python devolve uma cópia do conteúdo do \textit{array}, feita por \texttt{tobytes()}, e o tensor é montado a partir desses \textit{bytes} com \texttt{Nx.from\_binary/2}; a passagem desses dados ao Elixir não acrescenta outra cópia (\autoref{sec:conversao-dados}). Com um \textit{backend} que aceita endereços, como o EXLA, o Python devolve apenas o endereço e o tamanho do \textit{array}, e o tensor é criado sobre essa mesma memória com \texttt{Nx.from\_pointer/4}, sem cópia. Em ambos os casos, o usuário não informa tipo nem forma.
+
+A reconstrução a partir do endereço só é adequada quando o \textit{array} devolvido ainda é uma visão sobre a memória alocada pelo próprio EXLA. Isso acontece quando o código Python altera os valores do próprio \textit{array}, como \texttt{arr *= 10} no \autoref{code:quick-start}, que grava o resultado na mesma memória. Já uma expressão como \texttt{arr * 10} guarda o resultado em um \textit{array} novo, alocado pelo NumPy, sem garantia de que seu endereço respeite o alinhamento que a \gls{XLA} exige de seus \textit{buffers}, isto é, que seja múltiplo de um determinado número de \textit{bytes}; nos testes, a tentativa de reconstruí-lo com o EXLA falhou de forma intermitente com um erro de dados desalinhados. Para esses resultados, a reconstrução deve usar o \texttt{Nx.BinaryBackend}, e o tensor pode depois ser transferido para o EXLA.
+
+O caminho sem cópia impõe ainda um contrato de tempo de vida. Depois da reconstrução, há dois tensores \gls{Nx} para a mesma alocação: o original, que possui o \textit{DeviceBuffer}, e o reconstruído, que apenas o referencia, pois \texttt{Nx.from\_pointer/4} não transfere a posse da memória (\autoref{sec:exla-memoria}). Se o original deixar de ser referenciado, o coletor de lixo da \gls{BEAM} pode liberar o \textit{buffer}, e o tensor reconstruído e a visão em Python passam a apontar para memória liberada. Não basta que a variável ainda exista no código: a partir do último ponto em que ela é usada, o coletor pode liberá-la. O original deve, portanto, permanecer referenciado até depois do último uso do tensor reconstruído. O \autoref{code:gc} mostra as duas formas.
+
+\begin{sourcecode}[htb]
+\caption{Uso incorreto e uso correto do contrato de tempo de vida}
+\label{code:gc}
+\codigofonte{Elixir}{gc_uso_correto_incorreto.exs}
+\fonte{Autoria própria}
+\end{sourcecode}
+
+Os padrões recomendados são devolver o original junto com o resultado, como no \autoref{code:gc}, ou guardá-lo em um processo de longa duração, como um \textit{GenServer}, enquanto o tensor reconstruído estiver em uso.
+
+O contrato não é apenas teórico. Na primeira versão do \textit{script} de medição da \autoref{sec:avaliacao}, os tensores da etapa de aquecimento eram descartados logo após a reconstrução. O coletor de lixo liberou o \textit{buffer} EXLA de origem enquanto a visão ainda o referenciava, e o processo foi encerrado abruptamente pelo sistema operacional. Em um teste isolado com um tensor de cinco elementos, a reconstrução a partir de um tensor original já liberado devolveu valores sem relação com os originais. Ao manter todos os tensores referenciados até o fim do \textit{script}, os valores passaram a ser os esperados em todas as execuções. A violação do contrato produz, portanto, leitura de memória liberada ou o encerramento do processo.
+
+Há uma limitação conhecida nesse ponto. Para os tipos sub-byte no EXLA, o \textit{buffer} visto pelo Python é o do tensor ampliado (\autoref{sec:cobertura-tipos}), criado dentro de \texttt{encode\_pointer/1}. Como a função devolve apenas o \texttt{Pythonx.Object}, nenhuma referência Elixir a esse tensor sobrevive, e o \textit{buffer} pode ser coletado antes que o código Python o leia. Essa janela de uso após a liberação não foi corrigida nesta versão e não afeta os demais tipos; ela é retomada na \autoref{sec:limitacoes}.
+
+\section{Práticas de engenharia e disponibilização}\label{sec:engenharia}
+
+O código-fonte da nx\_py está publicado em um repositório público no GitHub\footnote{\url{https://github.com/GustavoAdamee/nx_py}. A biblioteca fica no diretório \texttt{nx\_py}.}, sob a licença MIT, que permite uso, modificação e redistribuição, inclusive comercial, desde que mantido o aviso de autoria. O repositório reúne a biblioteca, os \textit{scripts} de verificação usados neste capítulo e os dados medidos, e preserva o histórico de desenvolvimento, incluindo as revisões dos \textit{pull requests}.
+
+A biblioteca tem uma suíte de testes automatizados escrita com ExUnit, a ferramenta de testes padrão do Elixir, organizada de modo a espelhar os módulos:
+
+\begin{itemize}
+    \item \texttt{dtype\_test.exs}: correspondência entre tipos nos dois sentidos, incluindo a ausência dos tipos sub-byte na volta e o erro para nomes desconhecidos;
+    \item \texttt{encoder\_test.exs}: pré-condições estruturais da codificação, como o tamanho do binário, o endereço exportado pelo EXLA e a conversão dos tipos sub-byte;
+    \item \texttt{nx\_py\_test.exs}: preparação do ambiente Python por \texttt{init\_python/1};
+    \item \texttt{integration\_test.exs}: idas e voltas com o interpretador Python real nos dois caminhos, incluindo a escrita feita em Python diretamente sobre o \textit{DeviceBuffer}, um tensor de saída separado e a reconstrução de um \texttt{NxTensor} criado em Python.
+\end{itemize}
+
+A execução de \texttt{mix test} resulta em 26 testes, sem falhas. Além da suíte, \textit{scripts} no diretório \texttt{livebook\_files} do repositório complementam a verificação com três provas: a prova de integração (\texttt{nx\_py\_integration\_proof.exs}), o protocolo de medição de memória (\texttt{rss\_repetitions.exs} e \texttt{rss\_measure.exs}) e a prova automatizada com o depurador LLDB (\texttt{lldb\_zero\_copy\_auto.exs}). Cada \textit{script} instala as próprias dependências e pode ser reexecutado com um único comando.
+
+A documentação é composta pelo README, que contém o exemplo de uso, a matriz de compatibilidade, a tabela de tipos e as regras de tempo de vida da memória, pela documentação das funções públicas e por um \textit{notebook} Livebook demonstrativo. O desenvolvimento foi conduzido com controle de versão por meio de \textit{pull requests} revisados pelo coorientador, e as dependências foram fixadas como descrito na \autoref{sec:requisitos} para que os resultados possam ser reproduzidos.
+
+O escopo da versão atual (0.1.0) é a execução em \gls{CPU}, com os \textit{backends} EXLA (cliente \texttt{:host}) e \texttt{Nx.BinaryBackend}, tendo o NumPy como representação no lado Python. A biblioteca ainda não está publicada no Hex e é instalada a partir do repositório.
+
+\section{Avaliação empírica dos mecanismos de transferência}\label{sec:avaliacao}
+
+Esta seção verifica, por medição, onde ocorrem cópias de dados e onde não ocorrem, conforme o quarto objetivo específico. Não se trata de comparar o desempenho dos caminhos: o tempo de execução não é medido. São usadas duas evidências complementares, o crescimento do uso de memória do processo, medido pelo \gls{RSS}, e a identidade de endereço observada por um depurador externo. A \autoref{tab:ambiente} descreve o ambiente em que ambas foram obtidas.
+
+\begin{table}[htb]
+\centering
+\caption{Ambiente das medições}
+\label{tab:ambiente}
+\small
+\begin{tabular}{ll}
+\toprule
+\textbf{Componente} & \textbf{Versão} \\
+\midrule
+Sistema e \textit{hardware} & macOS 26.3, Apple M3, 16 GB de memória \\
+Elixir / Erlang & Elixir 1.18.4, \gls{OTP} 28 (ERTS 16.0.2) \\
+\gls{Nx} e EXLA & 0.11.0 (git, \textit{commit} \texttt{4c741d35}) \\
+Pythonx & 0.4.10 (Hex) \\
+nx\_py & 0.1.0 \\
+Python & CPython 3.13.5, NumPy 2.2.2, \texttt{ml\_dtypes} 0.5.0 \\
+Depurador (apenas na \autoref{subsec:lldb}) & lldb-1703.0.234.3 \\
+\bottomrule
+\end{tabular}
+\fonte{Autoria própria}
+\end{table}
+
+\subsection{Protocolo de medição de memória}\label{subsec:protocolo-rss}
+
+A medição é feita por dois \textit{scripts}. O orquestrador, \texttt{rss\_repetitions.exs}, dispara o \textit{script} de medição, \texttt{rss\_measure.exs}, uma vez por execução, sempre em um processo \texttt{elixir} novo; cada execução parte, portanto, de uma \gls{BEAM} e de um interpretador Python recém-iniciados. Cada caminho é executado onze vezes: a primeira é um aquecimento, marcada no arquivo de dados e excluída da análise, e as outras dez são as medições. Os caminhos se alternam a cada execução, para que variações lentas no estado da máquina afetem ambos igualmente. Dentro de cada execução, um tensor de oito elementos percorre a ida, a operação e a volta antes da medição, para que o custo de importar o NumPy, o \texttt{ml\_dtypes} e o pacote \texttt{nx\_py} não seja atribuído às fases medidas.
+
+A entrada é um tensor de $10^6$ elementos de ponto flutuante de 32 \textit{bits}, ou 3906~KB, criado com \texttt{Nx.iota} antes da primeira amostra, no \texttt{Nx.BinaryBackend} para o caminho com cópia e no EXLA com o cliente \texttt{:host} para o caminho sem cópia. Os dois caminhos executam a mesma operação em Python, uma multiplicação por dez feita sobre o próprio \textit{array}, sem criar outro; a única diferença entre eles é, portanto, o mecanismo de transferência. São medidas três fases: a codificação, isto é, o envio do tensor ao Python; a operação; e a reconstrução, isto é, a volta ao Elixir, com o mesmo \textit{backend} da entrada.
+
+Antes e depois de cada fase, o \textit{script} força a coleta de lixo na \gls{BEAM} e no Python, para descartar objetos temporários, e lê o \gls{RSS}, isto é, a memória física ocupada pelo processo segundo o sistema operacional. O \gls{RSS} é usado em vez das estatísticas de memória da própria \gls{BEAM} porque o EXLA e o interpretador Python reservam memória por conta própria, fora do controle da \gls{BEAM}, e essa memória não aparece nas estatísticas dela.
+
+Ao fim de cada execução, o \textit{script} também confere se o experimento se comportou como esperado. O tensor devolvido pelo Python deve começar com $[0, 10, 20]$, o que mostra que a multiplicação foi feita. O tensor original deve continuar $[0, 1, 2]$ no caminho com cópia, pois o Python alterou apenas uma cópia, e passar a $[0, 10, 20]$ no caminho sem cópia, pois o Python alterou a mesma memória. Se algum valor diferir, a execução é interrompida; todas as execuções passaram nessa conferência. Os resultados são gravados em um arquivo CSV com uma linha por caminho, execução e fase.
+
+\subsection{Resultados da medição de memória}\label{subsec:resultados-rss}
+
+A \autoref{tab:rss} apresenta o crescimento do \gls{RSS} em cada fase, e a \autoref{fig:rss} mostra o total por execução nos dois caminhos.
+
+\begin{table}[htb]
+\centering
+\caption{Crescimento do RSS por fase (10 execuções por caminho; tensor de 3906 KB)}
+\label{tab:rss}
+\small
+\begin{tabular}{lrrrr}
+\toprule
+\textbf{Caminho} & \textbf{Codificação} & \textbf{Operação} & \textbf{Reconstrução} & \textbf{Total} \\
+\midrule
+Com cópia & 7872 (7872--7888) & 0 (0--48) & 0 (0--0) & 7872 (7872--7936) \\
+Sem cópia & 0 (0--0) & 0 (0--0) & 0 (0--0) & 0 (0--0) \\
+\bottomrule
+\end{tabular}
+\fonte{Autoria própria}
+\legend{Valores em KB: mediana (mínimo--máximo). Com cópia: \texttt{Nx.BinaryBackend}; sem cópia: EXLA com o cliente \texttt{:host}.}
+\end{table}
+
+\begin{figure}[htb]
+\centering
+\caption{Crescimento total do RSS por execução em cada caminho}
+\label{fig:rss}
+% Total por execução: soma das três fases (encode, op, decode), acumulada na
+% linha de decode, que vem sempre logo após as outras duas no CSV.
+\pgfplotstableread[col sep=comma]{dados/rss.csv}\rssdados
+\pgfplotstablecreatecol[create col/expr={\thisrow{delta_kb}+\prevrow{delta_kb}}]{soma2}\rssdados
+\pgfplotstablecreatecol[create col/expr={\thisrow{delta_kb}+\prevrow{soma2}}]{total}\rssdados
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.8\textwidth, height=7cm,
+    ymin=0, ymax=9500,
+    xmin=-0.6, xmax=1.6,
+    xtick={0,1},
+    xticklabels={\texttt{Nx.BinaryBackend} (com cópia), EXLA \texttt{:host} (sem cópia)},
+    ylabel={$\Delta$RSS total por execução (KB)},
+    ytick={0,2000,4000,6000,8000},
+    scaled y ticks=false,
+    yticklabel style={/pgf/number format/.cd, 1000 sep={.}},
+    axis x line*=bottom, axis y line*=left,
+    ymajorgrids, grid style={black!12},
+    tick label style={font=\small}, label style={font=\small},
+    clip=false,
+  ]
+  % Barras: mediana do total por execução (valores da Tabela de resultados)
+  \addplot[ybar, bar width=1.4cm, bar shift=0pt, draw=none, fill=black!30]
+    coordinates {(0,7872) (1,0)};
+  % Referências: uma e duas vezes o tamanho do tensor
+  \draw[densely dashed, black!60] (axis cs:-0.6,3906) -- (axis cs:1.6,3906)
+      node[anchor=west, font=\scriptsize, align=left] {1$\times$ tensor\\(3906 KB)};
+  \draw[densely dashed, black!60] (axis cs:-0.6,7812) -- (axis cs:1.6,7812)
+      node[anchor=west, font=\scriptsize, align=left] {2$\times$ tensor\\(7812 KB)};
+  % Pontos: total de cada execução, aquecimento excluído; deslocamento
+  % horizontal pelo número da execução, para que valores iguais não se sobreponham
+  \addplot[only marks, mark=*, mark size=1.8pt, black,
+           manter={fase}{decode}, manter={aquecimento}{false},
+           manter={caminho}{binary}]
+    table[x expr={(\thisrow{execucao}-5.5)*0.05}, y=total] {\rssdados};
+  \addplot[only marks, mark=*, mark size=1.8pt, black,
+           manter={fase}{decode}, manter={aquecimento}{false},
+           manter={caminho}{exla}]
+    table[x expr={1+(\thisrow{execucao}-5.5)*0.05}, y=total] {\rssdados};
+  \node[font=\small, anchor=south] at (axis cs:0,8000) {mediana 7872};
+  \node[font=\small, anchor=south] at (axis cs:1,450) {mediana 0};
+\end{axis}
+\end{tikzpicture}
+\fonte{Autoria própria}
+\legend{Barras: mediana; pontos: cada uma das 10 execuções, com aquecimento excluído; linhas tracejadas: uma e duas vezes o tamanho do tensor.}
+\end{figure}
+
+No caminho com cópia, a codificação aumenta o \gls{RSS} em 7872~KB na mediana, valor próximo de duas vezes o tamanho do tensor (7812~KB). O resultado corresponde às duas cópias previstas na \autoref{sec:caminho-copia}: o objeto \texttt{bytes} criado pelo Pythonx e o \textit{array} produzido por \texttt{copy()}. A diferença de 60~KB é compatível com a granularidade de página da medição e com a memória de controle dos próprios objetos. No caminho sem cópia, o crescimento é zero em todas as fases e em todas as execuções, o que é coerente com uma visão sobre o \textit{DeviceBuffer} existente. Como a dispersão entre execuções não passa de 64~KB, enquanto a diferença entre os caminhos é de cerca de 7,7~MB, os resultados não dependem de teste estatístico para serem interpretados.
+
+A reconstrução no caminho com cópia exige cautela. A \autoref{sec:reconstrucao} prevê uma cópia, feita por \texttt{tobytes()}, mas o \gls{RSS} não cresce nessa fase. A explicação mais provável é que o alocador reaproveita páginas liberadas pelos objetos temporários da codificação, e o processo não precisa solicitar novas páginas ao sistema operacional. Essa cópia, portanto, não é observável pelo \gls{RSS} neste experimento, o que não significa que ela não ocorra. A \autoref{tab:rss-interpretacao} resume a relação entre as cópias previstas pela análise do código e o que a medição mostra.
+
+\begin{table}[htb]
+\centering
+\caption{Cópias previstas e crescimento do RSS observado}
+\label{tab:rss-interpretacao}
+\small
+\begin{tabular}{p{3.1cm}p{2.3cm}p{2.6cm}p{6.2cm}}
+\toprule
+\textbf{Caminho e fase} & \textbf{Cópias previstas} & \textbf{$\Delta$RSS (mediana)} & \textbf{Mecanismo} \\
+\midrule
+Com cópia, codificação & 2 & 7872 KB ($\approx 2\times$) & \texttt{PyBytes\_FromStringAndSize} no Pythonx e \texttt{copy()} no NumPy \\
+Com cópia, reconstrução & 1 & 0 KB & \texttt{tobytes()}; não observável pelo RSS, provavelmente por reaproveitamento de páginas \\
+Sem cópia, codificação & 0 & 0 KB & visão \texttt{ctypes} sobre o \textit{DeviceBuffer} \\
+Sem cópia, reconstrução & 0 & 0 KB & \texttt{Nx.from\_pointer/4} sobre o mesmo endereço \\
+\bottomrule
+\end{tabular}
+\fonte{Autoria própria}
+\end{table}
+
+\subsection{Identidade de endereço observada pelo LLDB}\label{subsec:lldb}
+
+O \gls{RSS} mostra que o caminho sem cópia não aloca memória proporcional ao tensor, mas não mostra, por si só, que Elixir e Python acessam a mesma região. Para isso, o \textit{script} \texttt{lldb\_zero\_copy\_auto.exs} usa o depurador LLDB como um terceiro observador, externo aos dois ambientes. O \textit{script} conecta o depurador ao processo em execução apenas para ler e escrever memória em um endereço conhecido, sem pausar o programa. Por isso, não exige privilégios de administrador nem uma compilação de depuração do EXLA. A prova tem três fases, sobre um tensor EXLA \texttt{\{:s, 32\}} de cinco elementos:
+
+\begin{enumerate}
+    \item o Elixir cria o tensor $[1, 2, 3, 4, 5]$ e obtém o endereço \texttt{0xAC8F8C6C0} e o tamanho de 20 \textit{bytes}; o LLDB lê esse endereço e encontra os mesmos cinco valores;
+    \item o Python recebe o tensor pela nx\_py e executa \texttt{arr[0] = 99}; o endereço informado pelo NumPy é o mesmo obtido pelo Elixir, o NumPy indica que o \textit{array} não é dono da memória, e o LLDB passa a ler 99 na primeira posição;
+    \item o LLDB grava o valor 77 no quinto elemento, no endereço \texttt{0xAC8F8C6C0 + 16}, sem passar por nenhum dos dois ambientes; em seguida, o tensor original lido no Elixir e o \textit{array} lido no Python valem ambos $[99, 2, 3, 4, 77]$.
+\end{enumerate}
+
+A \autoref{tab:lldb} resume o que cada observador lê ao fim de cada fase. O \autoref{code:lldb} reproduz o trecho do registro da sessão correspondente à terceira fase.
+
+\begin{table}[htb]
+\centering
+\caption{Valores lidos por cada observador ao fim de cada fase da prova com o LLDB}
+\label{tab:lldb}
+\small
+\begin{tabular}{llll}
+\toprule
+\textbf{Fase} & \textbf{Elixir} & \textbf{Python} & \textbf{LLDB} \\
+\midrule
+1. Criação no Elixir & $[1, 2, 3, 4, 5]$ & -- & $[1, 2, 3, 4, 5]$ \\
+2. Escrita no Python (\texttt{arr[0] = 99}) & -- & $[99, 2, 3, 4, 5]$ & $[99, 2, 3, 4, 5]$ \\
+3. Escrita no LLDB (elemento 4 = 77) & $[99, 2, 3, 4, 77]$ & $[99, 2, 3, 4, 77]$ & $[99, 2, 3, 4, 77]$ \\
+\bottomrule
+\end{tabular}
+\fonte{Autoria própria}
+\legend{O traço indica que o observador não foi consultado naquela fase.}
+\end{table}
+
+\begin{sourcecode}[htb]
+\caption{Trecho do registro da prova com o LLDB (terceira fase)}
+\label{code:lldb}
+\codigofonte{}{lldb_zero_copy_fase3.log}
+\fonte{Autoria própria}
+\end{sourcecode}
+
+Os três observadores leem e escrevem a mesma região de memória, e uma escrita feita por qualquer um deles é vista pelos outros dois. Isso confirma, de forma independente da medição de \gls{RSS}, que o caminho sem cópia não duplica os dados.
+
+\subsection{Limitações da avaliação}\label{subsec:limitacoes-avaliacao}
+
+A avaliação tem limitações que restringem o alcance das conclusões. O \gls{RSS} é medido em páginas de memória, de modo que variações menores do que uma página não aparecem, e o reaproveitamento de páginas pelo alocador pode ocultar cópias, como na reconstrução do caminho com cópia; por isso, a ausência de crescimento é tratada como evidência de não alocação apenas quando é acompanhada de outra evidência, como a prova com o LLDB no caminho sem cópia. As medições foram feitas em uma única máquina, com um único tamanho de tensor e apenas em \gls{CPU}, e não cobrem outros sistemas operacionais nem os clientes de \gls{GPU} do EXLA. Por fim, o tempo de execução não foi medido, pois o objetivo é identificar onde ocorrem cópias, e não comparar o desempenho dos caminhos.

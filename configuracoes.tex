@@ -135,7 +135,7 @@
   \setlength{\glspagelistwidth}{0pt}%
   \renewenvironment{theglossary}{%
     \begin{Spacing}{1}%
-    \begin{longtable}{@{}p{25mm}@{}p{\glsdescwidth}}%
+    \begin{longtable}{@{}p{25mm}@{}p{\glsdescwidth}@{}}%
   }{%
     \end{longtable}%
     \end{Spacing}%
@@ -214,6 +214,43 @@
     \includegraphics[width=0.85\textwidth]{figuras/codigos/#1}%
   }{%
     \fbox{\begin{minipage}{0.85\textwidth}\centering\vspace{3cm}\textit{Imagem pendente: }\texttt{#1}\vspace{3cm}\end{minipage}}%
+  }%
+}
+
+%% Bloco da licença Creative Commons na folha de rosto.
+%%
+%% O \licencaCCTabela do utfpr.cls soma 3,2 cm + 13,2 cm (mais o espaçamento
+%% interno da tabela aninhada), o que excede a largura do texto (16 cm) e gera
+%% um "Overfull \hbox". Aqui as colunas somam exatamente \textwidth.
+\renewcommand{\licencaCCTabela}[4]{%
+    \begin{tabular}[t]{@{}p{#3}@{}p{\dimexpr\textwidth-#3\relax}@{}}
+        \setstretch{.6}
+        \centering \includegraphics[scale=0.6]{./PreTexto/arquivos/licencasCC/#1} & \multirow{2}{*}{\setstretch{.9}\small\begin{tabular}{@{}p{\dimexpr\textwidth-#3\relax}@{}}\vspace{-1.2cm}#2\end{tabular}} \\
+        \centering \vspace{-0.7cm} \href{#4}{~\textcolor{blue}{\small\underline{4.0 Internacional}}} &
+    \end{tabular}%
+}
+
+%% Diagramas (TikZ) e gráficos lidos diretamente de dados/*.csv (pgfplots).
+\usepackage{pgfplots}
+\usepackage{pgfplotstable}
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{positioning, arrows.meta, fit, calc}
+
+%% Filtro de linhas para gráficos lidos de dados/*.csv: mantém apenas as linhas
+%% em que a coluna #1 tem o valor textual #2. Pode ser repetido no mesmo \addplot.
+%% Uso: \addplot[manter={fase}{decode}, manter={aquecimento}{false}] table ...
+\pgfplotsset{manter/.style 2 args={x filter/.append code={%
+  \getthisrow{#1}\manterlido\edef\manteresperado{#2}%
+  \ifx\manterlido\manteresperado\else\def\pgfmathresult{nan}\fi}}}
+
+%% Insere uma figura de figuras/ ou, se o arquivo ainda não existir, uma caixa de
+%% espaço reservado com a descrição do que a figura deve conter.
+%% Uso: \imagemfigura[largura]{arquivo.pdf}{descrição}
+\newcommand{\imagemfigura}[3][0.9\textwidth]{%
+  \IfFileExists{figuras/#2}{%
+    \includegraphics[width=#1]{figuras/#2}%
+  }{%
+    \fbox{\begin{minipage}{0.85\textwidth}\centering\vspace{1.5cm}\textit{Figura pendente: }\texttt{#2}\\[2mm]\small #3\vspace{1.5cm}\end{minipage}}%
   }%
 }
 
