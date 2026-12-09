@@ -12,11 +12,13 @@ Nos últimos anos, iniciativas como o \gls{Nx}, criado por Sean Moriarity e Jos�
 
 Assim, investigar mecanismos de interoperabilidade entre Elixir e Python torna-se relevante para permitir o reaproveitamento de bibliotecas numéricas e de aprendizado de máquina amplamente utilizadas, sem que aplicações Elixir precisem abrir mão das propriedades de concorrência e robustez oferecidas pela \gls{BEAM}.
 
+Este trabalho adota a perspectiva de uma aplicação Elixir que precisa de uma biblioteca Python. A integração poderia ser feita no sentido oposto, com um programa Python que chama código Elixir, mas a escolha decorre da motivação acima: o que se busca preservar é a aplicação concorrente, supervisionada e tolerante a falhas que a \gls{BEAM} hospeda, e o que se busca acrescentar são as bibliotecas do Python. Nessa direção, a \gls{BEAM} continua no controle do processo, e o Python é usado como um recurso, chamado quando necessário. Isso não significa que os dados trafeguem em um único sentido: o tensor vai ao Python e volta ao Elixir, e os dois sentidos são tratados neste trabalho. A direção diz respeito a qual ambiente hospeda o outro.
+
 \section{Objetivos}\label{sec:objetivos}
 
 \subsection{Objetivo geral}\label{subsec:objetivo-geral}
 
-O objetivo geral deste trabalho é investigar e desenvolver mecanismos de interoperabilidade entre Numerical Elixir e Python, resultando na biblioteca nx\_py, que permite que aplicações escritas em Elixir utilizem bibliotecas consolidadas do ecossistema Python de forma integrada, com suporte a transferência de tensores, isto é, arranjos multidimensionais de valores numéricos de um mesmo tipo, com e sem cópia de memória.
+O objetivo geral deste trabalho é investigar e desenvolver mecanismos de interoperabilidade entre Numerical Elixir e Python, resultando na biblioteca nx\_py, que permite que aplicações escritas em Elixir utilizem bibliotecas consolidadas do ecossistema Python de forma integrada, com suporte a transferência de tensores (arranjos multidimensionais de valores numéricos de um mesmo tipo) com e sem cópia de memória.
 
 \subsection{Objetivos específicos}\label{subsec:objetivos-especificos}
 
@@ -31,4 +33,4 @@ Como objetivos específicos, este trabalho busca:
 
 \section{Estrutura do documento}\label{sec:estrutura}
 
-Este documento está organizado em quatro capítulos. O primeiro capítulo apresenta a contextualização, a motivação e os objetivos do trabalho. O segundo capítulo aborda a fundamentação teórica, reunindo os conceitos e mecanismos técnicos necessários para compreender a interoperabilidade proposta. O terceiro capítulo descreve o desenvolvimento da biblioteca nx\_py, incluindo sua arquitetura, os caminhos de transferência com e sem cópia, a cobertura de tipos, o gerenciamento de memória e a avaliação empírica dos mecanismos de transferência. Por fim, o quarto capítulo apresenta as conclusões e os trabalhos futuros.
+Este documento está organizado em cinco capítulos. O primeiro capítulo apresenta a contextualização, a motivação e os objetivos do trabalho. O segundo capítulo aborda a fundamentação teórica, reunindo os conceitos e mecanismos técnicos necessários para compreender a interoperabilidade proposta. O terceiro capítulo descreve o projeto e a implementação da biblioteca nx\_py: os requisitos e a arquitetura, os caminhos de transferência com e sem cópia, a cobertura de tipos, o gerenciamento de memória e as práticas de engenharia. O quarto capítulo apresenta os resultados, com a avaliação empírica dos mecanismos de transferência e um exemplo de uso com uma biblioteca Python de processamento de imagens. Por fim, o quinto capítulo apresenta as conclusões e os trabalhos futuros.

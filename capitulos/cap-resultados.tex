@@ -1,0 +1,196 @@
+%%%% CAPÍTULO 4 - RESULTADOS
+
+\chapter{Resultados}\label{cap:resultados}
+
+Este capítulo apresenta os resultados obtidos com a biblioteca nx\_py. A \autoref{sec:avaliacao} avalia empiricamente os mecanismos de transferência descritos no \autoref{cap:desenvolvimento}, verificando por medição onde ocorrem cópias de dados. A \autoref{sec:exemplo-imagens} mostra a biblioteca em uso com uma biblioteca Python de processamento de imagens, em um exemplo também apresentado na defesa.
+
+\section{Avaliação empírica dos mecanismos de transferência}\label{sec:avaliacao}
+
+Esta seção verifica, por medição, onde ocorrem cópias de dados e onde não ocorrem, conforme o quarto objetivo específico. Não se trata de comparar o desempenho dos caminhos, e o tempo de execução não é medido, por três motivos. O primeiro é o objetivo: a pergunta deste trabalho é se o conteúdo do tensor é duplicado na fronteira entre Elixir e Python, e essa pergunta é respondida pela memória ocupada e pelos endereços acessados, não pelo tempo. O segundo é que, no caminho sem cópia, o custo da transferência não depende do tamanho do tensor, pois apenas metadados atravessam a fronteira (\autoref{sec:caminho-zero-copy}); uma medição de tempo apenas confirmaria, de forma indireta, o que a memória mostra diretamente. O terceiro é que tempos absolutos dependem do \textit{hardware}, da carga da máquina e do estado dos \textit{caches}, e exigiriam um protocolo próprio de \textit{benchmark} para serem comparáveis, fora do foco do trabalho, que é a interoperabilidade. São usadas duas evidências complementares, o crescimento do uso de memória do processo, medido pelo \gls{RSS}, e a identidade de endereço observada por um depurador externo. A \autoref{tab:ambiente} descreve o ambiente em que ambas foram obtidas.
+
+\begin{table}[htb]
+\centering
+\caption{Ambiente das medições}
+\label{tab:ambiente}
+\small
+\begin{tabular}{ll}
+\toprule
+\textbf{Componente} & \textbf{Versão} \\
+\midrule
+Sistema e \textit{hardware} & macOS 26.3, Apple M3, 16 GB de memória \\
+Elixir / Erlang & Elixir 1.18.4, \gls{OTP} 28 (ERTS 16.0.2) \\
+\gls{Nx} e EXLA & 0.11.0 (git, \textit{commit} \texttt{4c741d35}) \\
+Pythonx & 0.4.10 (Hex) \\
+nx\_py & 0.1.0 \\
+Python & CPython 3.13.5, NumPy 2.2.2, \texttt{ml\_dtypes} 0.5.0 \\
+Depurador (apenas na \autoref{subsec:lldb}) & lldb-1703.0.234.3 \\
+\bottomrule
+\end{tabular}
+\fonte{Autoria própria}
+\end{table}
+
+\subsection{Protocolo de medição de memória}\label{subsec:protocolo-rss}
+
+A medição é feita por dois \textit{scripts}. O orquestrador, \texttt{rss\_repetitions.exs}, dispara o \textit{script} de medição, \texttt{rss\_measure.exs}, uma vez por execução, sempre em um processo \texttt{elixir} novo; cada execução parte, portanto, de uma \gls{BEAM} e de um interpretador Python recém-iniciados. Cada caminho é executado onze vezes: a primeira é um aquecimento, marcada no arquivo de dados e excluída da análise, e as outras dez são as medições. Os caminhos se alternam a cada execução, para que variações lentas no estado da máquina afetem ambos igualmente. Dentro de cada execução, um tensor de oito elementos percorre a ida, a operação e a volta antes da medição, para que o custo de importar o NumPy, o \texttt{ml\_dtypes} e o pacote nx\_py não seja atribuído às fases medidas.
+
+A entrada é um tensor de $10^6$ elementos de ponto flutuante de 32 \textit{bits}, ou 3906~KB, criado com \texttt{Nx.iota} antes da primeira amostra, no \texttt{Nx.BinaryBackend} para o caminho com cópia e no EXLA com o cliente \texttt{:host} para o caminho sem cópia. Os dois caminhos executam a mesma operação em Python, uma multiplicação por dez feita sobre o próprio \textit{array}, sem criar outro; a única diferença entre eles é, portanto, o mecanismo de transferência. São medidas três fases: a codificação, isto é, o envio do tensor ao Python; a operação; e a reconstrução, isto é, a volta ao Elixir, com o mesmo \textit{backend} da entrada.
+
+Antes e depois de cada fase, o \textit{script} força a coleta de lixo na \gls{BEAM} e no Python, para descartar objetos temporários, e lê o \gls{RSS}, isto é, a memória física ocupada pelo processo segundo o sistema operacional. Como discutido na \autoref{sec:numerical-elixir}, o \gls{RSS} é necessário porque a memória do EXLA e do interpretador Python não aparece nas estatísticas da \gls{BEAM}.
+
+Ao fim de cada execução, o \textit{script} também confere se o experimento se comportou como esperado. O tensor devolvido pelo Python deve começar com $[0, 10, 20]$, o que mostra que a multiplicação foi feita. O tensor original deve continuar $[0, 1, 2]$ no caminho com cópia, pois o Python alterou apenas uma cópia, e passar a $[0, 10, 20]$ no caminho sem cópia, pois o Python alterou a mesma memória. Se algum valor diferir, a execução é interrompida; todas as execuções passaram nessa conferência. Os resultados são gravados em um arquivo CSV com uma linha por caminho, execução e fase.
+
+\subsection{Resultados da medição de memória}\label{subsec:resultados-rss}
+
+A \autoref{tab:rss} apresenta o crescimento do \gls{RSS} em cada fase, e a \autoref{fig:rss} mostra o total por execução nos dois caminhos.
+
+\begin{table}[htb]
+\centering
+\caption{Crescimento do RSS por fase (10 execuções por caminho; tensor de 3906 KB)}
+\label{tab:rss}
+\small
+\begin{tabular}{lrrrr}
+\toprule
+\textbf{Caminho} & \textbf{Codificação} & \textbf{Operação} & \textbf{Reconstrução} & \textbf{Total} \\
+\midrule
+Com cópia & 7872 (7872--7888) & 0 (0--48) & 0 (0--0) & 7872 (7872--7936) \\
+Sem cópia & 0 (0--0) & 0 (0--0) & 0 (0--0) & 0 (0--0) \\
+\bottomrule
+\end{tabular}
+\fonte{Autoria própria}
+\legend{Valores em KB: mediana (mínimo--máximo). Com cópia: \texttt{Nx.BinaryBackend}; sem cópia: EXLA com o cliente \texttt{:host}.}
+\end{table}
+
+\begin{figure}[htb]
+\centering
+\caption{Crescimento total do RSS por execução em cada caminho}
+\label{fig:rss}
+% Total por execução: soma das três fases (encode, op, decode), acumulada na
+% linha de decode, que vem sempre logo após as outras duas no CSV.
+\pgfplotstableread[col sep=comma]{dados/rss.csv}\rssdados
+\pgfplotstablecreatecol[create col/expr={\thisrow{delta_kb}+\prevrow{delta_kb}}]{soma2}\rssdados
+\pgfplotstablecreatecol[create col/expr={\thisrow{delta_kb}+\prevrow{soma2}}]{total}\rssdados
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.8\textwidth, height=7cm,
+    ymin=0, ymax=9500,
+    xmin=-0.6, xmax=1.6,
+    xtick={0,1},
+    xticklabels={\texttt{Nx.BinaryBackend} (com cópia), EXLA \texttt{:host} (sem cópia)},
+    ylabel={$\Delta$RSS total por execução (KB)},
+    ytick={0,2000,4000,6000,8000},
+    scaled y ticks=false,
+    yticklabel style={/pgf/number format/.cd, 1000 sep={.}},
+    axis x line*=bottom, axis y line*=left,
+    ymajorgrids, grid style={black!12},
+    tick label style={font=\small}, label style={font=\small},
+    clip=false,
+  ]
+  % Barras: mediana do total por execução (valores da Tabela de resultados)
+  \addplot[ybar, bar width=1.4cm, bar shift=0pt, draw=none, fill=black!30]
+    coordinates {(0,7872) (1,0)};
+  % Referências: uma e duas vezes o tamanho do tensor
+  \draw[densely dashed, black!60] (axis cs:-0.6,3906) -- (axis cs:1.6,3906)
+      node[anchor=west, font=\scriptsize, align=left] {1$\times$ tensor\\(3906 KB)};
+  \draw[densely dashed, black!60] (axis cs:-0.6,7812) -- (axis cs:1.6,7812)
+      node[anchor=west, font=\scriptsize, align=left] {2$\times$ tensor\\(7812 KB)};
+  % Pontos: total de cada execução, aquecimento excluído; deslocamento
+  % horizontal pelo número da execução, para que valores iguais não se sobreponham
+  \addplot[only marks, mark=*, mark size=1.8pt, black,
+           manter={fase}{decode}, manter={aquecimento}{false},
+           manter={caminho}{binary}]
+    table[x expr={(\thisrow{execucao}-5.5)*0.05}, y=total] {\rssdados};
+  \addplot[only marks, mark=*, mark size=1.8pt, black,
+           manter={fase}{decode}, manter={aquecimento}{false},
+           manter={caminho}{exla}]
+    table[x expr={1+(\thisrow{execucao}-5.5)*0.05}, y=total] {\rssdados};
+  \node[font=\small, anchor=south] at (axis cs:0,8000) {mediana 7872};
+  \node[font=\small, anchor=south] at (axis cs:1,450) {mediana 0};
+\end{axis}
+\end{tikzpicture}
+\fonte{Autoria própria}
+\legend{Barras: mediana; pontos: cada uma das 10 execuções, com aquecimento excluído; linhas tracejadas: uma e duas vezes o tamanho do tensor.}
+\end{figure}
+
+No caminho com cópia, a codificação aumenta o \gls{RSS} em 7872~KB na mediana, valor próximo de duas vezes o tamanho do tensor (7812~KB). O resultado corresponde às duas cópias previstas na \autoref{sec:caminho-copia}: o objeto \texttt{bytes} criado pelo Pythonx e o \textit{array} produzido por \texttt{copy()}. A diferença de 60~KB é compatível com a granularidade de página da medição e com a memória de controle dos próprios objetos. No caminho sem cópia, o crescimento é zero em todas as fases e em todas as execuções, o que é coerente com uma \textit{view} sobre o \texttt{DeviceBuffer} existente. Como a dispersão entre execuções não passa de 64~KB, enquanto a diferença entre os caminhos é de cerca de 7,7~MB, os resultados não dependem de teste estatístico para serem interpretados.
+
+A reconstrução no caminho com cópia exige cautela. A \autoref{sec:reconstrucao} prevê uma cópia, feita por \texttt{tobytes()}, mas o \gls{RSS} não cresce nessa fase. A explicação mais provável é que o alocador reaproveita páginas liberadas pelos objetos temporários da codificação, e o processo não precisa solicitar novas páginas ao sistema operacional. Essa cópia, portanto, não é observável pelo \gls{RSS} neste experimento, o que não significa que ela não ocorra. A \autoref{tab:rss-interpretacao} resume a relação entre as cópias previstas pela análise do código e o que a medição mostra.
+
+\begin{table}[htb]
+\centering
+\caption{Cópias previstas e crescimento do RSS observado}
+\label{tab:rss-interpretacao}
+\small
+\begin{tabular}{p{3.1cm}p{2.3cm}p{2.6cm}p{6.2cm}}
+\toprule
+\textbf{Caminho e fase} & \textbf{Cópias previstas} & \textbf{$\Delta$RSS (mediana)} & \textbf{Mecanismo} \\
+\midrule
+Com cópia, codificação & 2 & 7872 KB ($\approx 2\times$) & \texttt{PyBytes\_FromStringAndSize} no Pythonx e \texttt{copy()} no NumPy \\
+Com cópia, reconstrução & 1 & 0 KB & \texttt{tobytes()}; não observável pelo RSS, provavelmente por reaproveitamento de páginas \\
+Sem cópia, codificação & 0 & 0 KB & \textit{view} \texttt{ctypes} sobre o \texttt{DeviceBuffer} \\
+Sem cópia, reconstrução & 0 & 0 KB & \texttt{Nx.from\_pointer/4} sobre o mesmo endereço \\
+\bottomrule
+\end{tabular}
+\fonte{Autoria própria}
+\end{table}
+
+\subsection{Identidade de endereço observada pelo LLDB}\label{subsec:lldb}
+
+O \gls{RSS} mostra que o caminho sem cópia não aloca memória proporcional ao tensor, mas não mostra, por si só, que Elixir e Python acessam a mesma região. Para isso, o \textit{script} \texttt{lldb\_zero\_copy\_auto.exs} usa o depurador LLDB como um terceiro observador, externo aos dois ambientes. O \textit{script} conecta o depurador ao processo em execução apenas para ler e escrever memória em um endereço conhecido, sem pausar o programa. Por isso, não exige privilégios de administrador nem uma compilação de depuração do EXLA. A prova tem três fases, sobre um tensor EXLA \texttt{\{:s, 32\}} de cinco elementos:
+
+\begin{enumerate}
+    \item o Elixir cria o tensor $[1, 2, 3, 4, 5]$ e obtém o endereço \texttt{0xAC8F8C6C0} e o tamanho de 20 \textit{bytes}; o LLDB lê esse endereço e encontra os mesmos cinco valores;
+    \item o Python recebe o tensor pela nx\_py e executa \texttt{arr[0] = 99}; o endereço informado pelo NumPy é o mesmo obtido pelo Elixir, o NumPy indica que o \textit{array} não é dono da memória, e o LLDB passa a ler 99 na primeira posição;
+    \item o LLDB grava o valor 77 no quinto elemento, no endereço \texttt{0xAC8F8C6C0 + 16}, sem passar por nenhum dos dois ambientes; em seguida, o tensor original lido no Elixir e o \textit{array} lido no Python valem ambos $[99, 2, 3, 4, 77]$.
+\end{enumerate}
+
+A \autoref{tab:lldb} resume o que cada observador lê ao fim de cada fase. O \autoref{code:lldb} reproduz o trecho do registro da sessão correspondente à terceira fase.
+
+\begin{table}[htb]
+\centering
+\caption{Valores lidos por cada observador ao fim de cada fase da prova com o LLDB}
+\label{tab:lldb}
+\small
+\begin{tabular}{llll}
+\toprule
+\textbf{Fase} & \textbf{Elixir} & \textbf{Python} & \textbf{LLDB} \\
+\midrule
+1. Criação no Elixir & $[1, 2, 3, 4, 5]$ & -- & $[1, 2, 3, 4, 5]$ \\
+2. Escrita no Python (\texttt{arr[0] = 99}) & -- & $[99, 2, 3, 4, 5]$ & $[99, 2, 3, 4, 5]$ \\
+3. Escrita no LLDB (elemento 4 = 77) & $[99, 2, 3, 4, 77]$ & $[99, 2, 3, 4, 77]$ & $[99, 2, 3, 4, 77]$ \\
+\bottomrule
+\end{tabular}
+\fonte{Autoria própria}
+\legend{O traço indica que o observador não foi consultado naquela fase.}
+\end{table}
+
+\begin{sourcecode}[htb]
+\caption{Trecho do registro da prova com o LLDB (terceira fase)}
+\label{code:lldb}
+\codigofonte{}{lldb_zero_copy_fase3.log}
+\fonte{Autoria própria}
+\end{sourcecode}
+
+Os três observadores leem e escrevem a mesma região de memória, e uma escrita feita por qualquer um deles é vista pelos outros dois. Isso confirma, de forma independente da medição de \gls{RSS}, que o caminho sem cópia não duplica os dados.
+
+\subsection{Limitações da avaliação}\label{subsec:limitacoes-avaliacao}
+
+A avaliação tem limitações que restringem o alcance das conclusões. O \gls{RSS} é medido em páginas de memória, de modo que variações menores do que uma página não aparecem, e o reaproveitamento de páginas pelo alocador pode ocultar cópias, como na reconstrução do caminho com cópia; por isso, a ausência de crescimento é tratada como evidência de não alocação apenas quando é acompanhada de outra evidência, como a prova com o LLDB no caminho sem cópia. As medições foram feitas em uma única máquina, com um único tamanho de tensor e apenas em \gls{CPU}, e não cobrem outros sistemas operacionais nem os clientes de \gls{GPU} do EXLA. Por fim, o tempo de execução não foi medido, pois o objetivo é identificar onde ocorrem cópias, e não comparar o desempenho dos caminhos.
+
+\section{Exemplo de uso: processamento de imagens com o scikit-image}\label{sec:exemplo-imagens}
+
+A avaliação da \autoref{sec:avaliacao} usa tensores sintéticos e operações simples, adequadas para medir onde ocorrem cópias. Para mostrar a biblioteca em uma tarefa próxima de um uso real, foi construído um \textit{notebook} Livebook, \texttt{demo\_imagens.livemd}, disponível no diretório \texttt{livebook\_files} do repositório e apresentado na defesa. Nele, uma aplicação Elixir usa o scikit-image \citep{scikitimage2014}, biblioteca Python de processamento de imagens que não tem equivalente no ecossistema Elixir.
+
+Uma imagem colorida é representada como um tensor \gls{Nx} de inteiros sem sinal de 8 \textit{bits}, com forma $\{\textit{altura}, \textit{largura}, 3\}$, em que a última dimensão corresponde aos canais vermelho, verde e azul. O \textit{notebook} gera no próprio Elixir uma imagem de $320 \times 480$ \textit{pixels}, com um gradiente de cores e um círculo ao centro, e prepara o ambiente Python com \texttt{NxPy.init\_python(extra\_deps: ["scikit-image==0.25.2"])}. O \autoref{code:demo-imagens} mostra, de forma resumida, a chamada que envia a imagem ao Python, aplica a detecção de bordas, uma das três operações oferecidas no \textit{notebook}, e traz o resultado de volta.
+
+\begin{sourcecode}[htb]
+\caption{Processamento de uma imagem Nx com o scikit-image por meio da nx\_py}
+\label{code:demo-imagens}
+\codigofonte{Elixir}{demo_imagens.exs}
+\fonte{Autoria própria}
+\end{sourcecode}
+
+As três operações são a detecção de bordas pelo filtro de Sobel, o desfoque gaussiano e um efeito de \textit{cartoon}, obtido pela segmentação da imagem em regiões pelo algoritmo SLIC e pela substituição de cada região por sua cor média. Cada uma combina várias funções do scikit-image, que recebem e devolvem \textit{arrays} NumPy de tipos diferentes: a conversão para tons de cinza e os filtros trabalham com pontos flutuantes, e a função \texttt{img\_as\_ubyte} converte o resultado de volta para inteiros de 8 \textit{bits}. Nada disso aparece do lado Elixir. O tensor entra no Python como qualquer outra variável global, o código usa \texttt{img.array} como um \textit{array} NumPy comum e devolve um \texttt{NxTensor}, e \texttt{NxPy.from\_python/2} reconstrói o tensor sem que o usuário informe tipo ou forma. Nas três operações, o tensor reconstruído tem o tipo \texttt{\{:u, 8\}} e a forma \texttt{\{320, 480, 3\}} da imagem original, e é exibido no \textit{notebook} ao lado dela.
+
+Sem a nx\_py, o mesmo código falha já na primeira etapa: o Pythonx não sabe converter um tensor \gls{Nx} e interrompe a chamada com o erro \texttt{Protocol.UndefinedError}, listando os tipos para os quais o protocolo \texttt{Pythonx.Encoder} está implementado. A alternativa seria converter manualmente a imagem em binário, enviá-la com a forma e o tipo, reconstruir o \textit{array} em Python e fazer o caminho inverso na volta, o que a biblioteca faz de forma transparente.
+
+O \textit{notebook} tem ainda uma segunda parte, que repete em pequena escala a medição da \autoref{subsec:resultados-rss}: um tensor de 500 MB é enviado ao Python pelos dois caminhos, e o crescimento do \gls{RSS} é exibido ao lado de cada um. Como na avaliação, o caminho com cópia faz a memória do processo crescer na ordem do tamanho do tensor, e o caminho sem cópia fica próximo de zero. Essa parte não substitui o protocolo da \autoref{sec:avaliacao}, que tem aquecimento e repetições, mas permite observar a diferença durante a demonstração.
